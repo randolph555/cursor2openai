@@ -18,22 +18,30 @@ from playwright.async_api import async_playwright
 
 CURSOR_URL = "https://www.cursor.com/zh/learn"
 USER_DATA_DIR = Path.home() / ".cursor_proxy" / "browser_session"
-DEFAULT_MODEL = "claude-sonnet-4-20250514"
+DEFAULT_MODEL = "anthropic/claude-sonnet-4.5"
 AVAILABLE_MODELS = [
     "gpt-5", "claude-opus-4-1-20250805", "claude-opus-4-20250514",
-    "claude-sonnet-4-20250514", "gemini-2.5-pro", "deepseek-v3.1"
+    "claude-sonnet-4-20250514", "anthropic/claude-sonnet-4.5", "gemini-2.5-pro", 
+    "google/gemini-2.5-flash", "deepseek-v3.1"
 ]
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 
+class MessagePart(BaseModel):
+    type: str
+    text: Optional[str] = None
+    image_url: Optional[dict] = None
+    image: Optional[str] = None  # 支持直接的 image 字段
+
 class Message(BaseModel):
     role: str
-    content: str
+    content: str | List[MessagePart]
 
 class ChatRequest(BaseModel):
     model: str = DEFAULT_MODEL
     messages: List[Message]
     stream: bool = False
+    tools: Optional[List[dict]] = None  # 支持 function calling
 
 def verify_OPENAI_API_KEY(authorization: Optional[str] = Header(None)):
     if not OPENAI_API_KEY:
@@ -75,13 +83,13 @@ class BrowserManager:
             await asyncio.sleep(3)
             
             test_result = await self.page.evaluate("""
-                async () => {
+                async (model) => {
                     try {
                         const resp = await fetch('/api/chat', {
                             method: 'POST',
                             headers: {'Content-Type': 'application/json'},
                             body: JSON.stringify({
-                                model: 'claude-sonnet-4-20250514',
+                                model: model,
                                 id: 'test',
                                 messages: [{role: 'user', parts: [{type: 'text', text: 'hi'}]}],
                                 trigger: 'submit-message'
@@ -92,7 +100,7 @@ class BrowserManager:
                         return {error: err.toString()};
                     }
                 }
-            """)
+            """, DEFAULT_MODEL)
             
             if test_result.get('status') == 200 or test_result.get('ok'):
                 self.is_ready = True
@@ -185,17 +193,55 @@ class BrowserManager:
 
 browser = None
 
-def to_cursor_format(messages: List[Message], model: str) -> dict:
-    return {
+def to_cursor_format(messages: List[Message], model: str, tools: Optional[List[dict]] = None) -> dict:
+    cursor_messages = []
+    for m in messages:
+        if isinstance(m.content, str):
+            # 纯文本消息
+            cursor_messages.append({
+                "role": m.role,
+                "parts": [{"type": "text", "text": m.content}]
+            })
+        else:
+            # 多部分消息（文本+图片）
+            parts = []
+            for part in m.content:
+                if part.type == "text":
+                    parts.append({"type": "text", "text": part.text})
+                elif part.type == "image_url" and part.image_url:
+                    # 转换 OpenAI 格式的图片为 Cursor 格式
+                    image_data = part.image_url.get("url", "")
+                    parts.append({"type": "image", "image": image_data})
+                elif part.type == "image" and part.image:
+                    # 直接的 image 格式
+                    parts.append({"type": "image", "image": part.image})
+            cursor_messages.append({
+                "role": m.role,
+                "parts": parts
+            })
+    
+    result = {
         "model": model,
         "id": f"req_{uuid.uuid4().hex[:16]}",
-        "messages": [
-            {"role": m.role, "parts": [{"type": "text", "text": m.content}]}
-            for m in messages
-        ],
+        "messages": cursor_messages,
         "trigger": "submit-message",
         "__rid": f"RID_{uuid.uuid4().hex}"
     }
+    
+    # 如果有 tools，添加到请求中
+    if tools:
+        result["tools"] = tools
+    
+    # 调试日志：打印发送的数据（截断图片数据）
+    import copy
+    debug_result = copy.deepcopy(result)
+    for msg in debug_result.get("messages", []):
+        for part in msg.get("parts", []):
+            if part.get("type") == "image" and part.get("image"):
+                part["image"] = part["image"][:50] + "..." if len(part["image"]) > 50 else part["image"]
+    print(f"🔍 发送给 Cursor 的数据: {json.dumps(debug_result, ensure_ascii=False, indent=2)}")
+    
+    return result
 
 def parse_sse(text: str) -> tuple:
     content = ""
@@ -243,7 +289,7 @@ async def chat(req: ChatRequest, authorization: Optional[str] = Header(None)):
     if req.model not in AVAILABLE_MODELS:
         raise HTTPException(400, f"不支持的模型: {req.model}")
     
-    cursor_req = to_cursor_format(req.messages, req.model)
+    cursor_req = to_cursor_format(req.messages, req.model, req.tools)
     
     if req.stream:
         async def generate():
